@@ -1,444 +1,364 @@
-# ═══════════════════════════════════════════════════════════════════════════
-# app.py — Фронтенд геосервиса
-# ═══════════════════════════════════════════════════════════════════════════
-#
-# Этот модуль реализует пользовательский интерфейс:
-# - Интерактивная карта для выбора области
-# - Панель настройки параметров анализа
-# - Визуализация результатов
-# - Экспорт данных
-#
-# Фреймворк: Streamlit (декларативный UI на Python)
-# Карта: Folium (обёртка над Leaflet.js)
-# ═══════════════════════════════════════════════════════════════════════════
+from html import escape  # Экранируем текст пользовательских слоёв в подсказках HTML.
+import logging  # Записываем подробности неожиданных ошибок в журнал.
 
-# ---------------------------------------------------------------------------
-# ИМПОРТ БИБЛИОТЕК
-# ---------------------------------------------------------------------------
+import streamlit as st  # Streamlit строит интерфейс геосервиса.
 
-# Streamlit — фреймворк для создания веб-интерфейса
-import streamlit as st
-
-# Folium — библиотека для создания интерактивных карт
-# Под капотом использует JavaScript-библиотеку Leaflet
-import folium
+import folium  # Folium создаёт карту Leaflet.
 from folium.features import GeoJsonTooltip   # Всплывающие подсказки
 from folium.plugins import Draw              # Инструменты рисования
 
-# Интеграция Folium со Streamlit
-from streamlit_folium import st_folium
+from streamlit_folium import st_folium  # Встраивает карту Folium в Streamlit.
 
-# Цветовые шкалы для карт
-import branca.colormap as cm
+import branca.colormap as cm  # Цветовая шкала карты.
 
-# Импорт функций бэкенда
-# Фронтенд знает только о публичном API бэкенда
-from backend import load_presets, run_analysis
+from backend import OsmDataError, load_presets, run_analysis  # Публичные функции бэкенда.
 
-# ---------------------------------------------------------------------------
-# КОНФИГУРАЦИЯ СТРАНИЦЫ
-# ---------------------------------------------------------------------------
-# set_page_config должен вызываться первым!
 
-st.set_page_config(
+st.set_page_config(  # Настройки страницы задаются до вывода элементов.
     page_title="DPO Geo-Service",    # Заголовок вкладки браузера
     page_icon="🗺️",                   # Иконка (эмодзи или путь к файлу)
     layout="wide",                    # Широкий макет (для карты)
 )
 
-# ---------------------------------------------------------------------------
-# ИНИЦИАЛИЗАЦИЯ SESSION STATE
-# ---------------------------------------------------------------------------
-#
-# Session State — механизм Streamlit для сохранения данных между
-# перезапусками скрипта. Без него при каждом действии пользователя
-# все переменные сбрасывались бы.
-#
-# Жизненный цикл Streamlit:
-# 1. Пользователь открывает страницу → скрипт выполняется
-# 2. Пользователь нажимает кнопку → скрипт выполняется ЗАНОВО
-# 3. Session State сохраняет данные между перезапусками
 
-# Инициализация переменных состояния (если ещё не существуют)
-for k, v in {
+for k, v in {  # Значения, с которых начинается новый сеанс.
     "custom_tags": [],    # Пользовательские слои
     "results": None,      # Результаты анализа (GeoDataFrame)
-    "bbox": None          # Выбранная область [west, south, east, north]
-}.items():
-    # setdefault добавляет значение только если ключ отсутствует
-    st.session_state.setdefault(k, v)
+    "drawing": None,      # Последняя нарисованная область
+    "bbox": None,         # Её ограничивающий прямоугольник
+    "map_center": [55.75, 37.62],  # При открытии карта центрируется на Москве.
+    "map_zoom": 11,  # Начальный уровень масштабирования.
+    "analysis_pending": False,  # Запрос анализа ждёт обработки.
+    "analysis_error": None,  # Сообщение об ошибке расчёта.
+    "custom_layer_error": None,  # Сообщение об ошибке в форме слоя.
+}.items():  # Добавляем каждое начальное значение отдельно.
+    st.session_state.setdefault(k, v)  # Состояние сохраняется при повторных запусках скрипта.
 
-# Загрузка предустановленных слоёв из конфигурации
-# Это происходит при каждом запуске, но файл маленький
-presets = load_presets()
+presets = load_presets()  # Читаем предустановленные слои из JSON.
+LAYER_METRICS = {"Количество объектов": "count", "Длина линий": "length", "Площадь полигонов": "area"}  # Соответствие между подписью в форме и методом расчёта.
 
-# Флаги для условной отрисовки элементов
-has_results = st.session_state.results is not None
+def save_map_selection():  # Обработчик изменений на карте.
+    """Сохраняет выбор до повторной отрисовки боковой панели."""  # Эта функция выполняется перед повторной отрисовкой.
+    map_state = st.session_state.get("map", {})  # Получаем данные последнего события карты.
+    if map_state.get("center"):  # Проверяем, передал ли компонент центр карты.
+        center = map_state["center"]  # Центр приходит как словарь координат.
+        st.session_state.map_center = [center["lat"], center["lng"]]  # Сохраняем положение между отрисовками.
+    if map_state.get("zoom") is not None:  # Масштаб может отсутствовать в событии.
+        st.session_state.map_zoom = map_state["zoom"]  # Запоминаем выбранный масштаб.
 
-# Подготовка результатов для карты (если есть)
-# Карта Folium работает в EPSG:4326, поэтому перепроецируем
-results_geo = (
-    st.session_state.results.to_crs("EPSG:4326")
-    if has_results
-    else None
-)
+    drawings = map_state.get("all_drawings")  # Список фигур приходит от инструмента рисования.
+    if drawings is None:  # Компонент ещё не передал данные о фигурах.
+        return  # Ждём события рисования или удаления.
 
-# ---------------------------------------------------------------------------
-# СОЗДАНИЕ МАКЕТА СТРАНИЦЫ
-# ---------------------------------------------------------------------------
-#
-# Двухколоночный макет:
-# - Левая колонка (5 частей): карта
-# - Правая колонка (2 части): панель управления
+    drawing = drawings[-1]["geometry"] if drawings else None  # Последняя фигура заменяет прежнюю.
+    if drawing == st.session_state.drawing:  # Перемещение карты и смена масштаба сохраняют фигуру.
+        return  # Сохраняем текущий результат при неизменной области.
 
-map_col, control_col = st.columns([5, 2])
+    st.session_state.drawing = drawing  # Запоминаем геометрию выбранной фигуры.
+    st.session_state.results = None  # Старый результат относится к другой области.
+    st.session_state.analysis_error = None  # Сообщение предыдущего расчёта больше не актуально.
+    if drawing is None:  # Пустое значение означает, что фигуру удалили.
+        st.session_state.bbox = None  # Удалённая фигура не задаёт область запроса.
+    else:  # Для нарисованной фигуры вычисляем границы.
+        lons, lats = zip(*drawing["coordinates"][0])  # Разделяем долготы и широты внешнего контура.
+        st.session_state.bbox = (min(lons), min(lats), max(lons), max(lats))  # Возвращаем границы в порядке запад, юг, восток, север.
 
-# ═══════════════════════════════════════════════════════════════════════════
-#                          ПАНЕЛЬ УПРАВЛЕНИЯ (ПРАВАЯ КОЛОНКА)
-# ═══════════════════════════════════════════════════════════════════════════
 
-with control_col:
-    # ------------------------------------
-    # Заголовок и описание
-    # ------------------------------------
-    st.markdown("### 🌍 Геоаналитический сервис")
-    st.caption("Буферный анализ инфраструктуры на H3‑сетке по данным OpenStreetMap")
-    
-    # Контейнер для динамических сообщений
-    # empty() создаёт placeholder, который можно заполнить позже
-    status_placeholder = st.empty()
-    
-    # ------------------------------------
-    # Индикатор выбора области
-    # ------------------------------------
-    if st.session_state.bbox:
-        st.success("Область на карте выбрана ✅")
-    else:
-        st.warning("На карте слева нарисуйте прямоугольник или полигон для анализа")
-    
-    # ------------------------------------
-    # Кнопки управления
-    # ------------------------------------
-    btn_run_col, btn_clear_col = st.columns(2)
-    
-    # Кнопка запуска анализа
-    run_btn = btn_run_col.button(
-        "Запустить анализ",
+def request_analysis():  # Обработчик кнопки запуска.
+    st.session_state.analysis_pending = True  # Запрашиваем расчёт при очередной отрисовке.
+    st.session_state.analysis_error = None  # Очищаем сообщение прошлой попытки.
+
+
+def clear_results():  # Обработчик кнопки очистки результата.
+    st.session_state.results = None  # Убираем предыдущий слой H3.
+    st.session_state.analysis_error = None  # Сбрасываем сообщение о сбое анализа.
+
+
+def add_custom_layer():  # Обрабатываем отправку формы своего слоя.
+    state = st.session_state  # Берём значения из состояния текущего сеанса.
+    name = state.c_name.strip()  # Удаляем внешние пробелы в названии.
+    key = state.c_key.strip()  # Читаем ключ тега OpenStreetMap.
+    value = state.c_value.strip()  # Читаем значение тега OpenStreetMap.
+    used_names = {tag["name"].casefold() for tag in presets + state.custom_tags}  # Собираем занятые названия без учёта регистра.
+    used_names.update({"geometry", "h3_index", "index_score"})  # Резервируем имена выходных столбцов.
+    if not (name and key and value):  # Для слоя требуются название и обе части тега.
+        state.custom_layer_error = "Заполните название слоя, OSM key и OSM value."  # Сообщаем, что обязательные поля не заполнены.
+    elif name.casefold() in used_names:  # Проверяем, занято ли название.
+        state.custom_layer_error = "Выберите другое название слоя."  # Просим выбрать уникальное имя.
+    else:  # Данные формы прошли проверку.
+        state.custom_layer_error = None  # Очищаем сообщение предыдущей попытки.
+        state.custom_tags.append({  # Добавляем новую конфигурацию слоя.
+            "name": name,  # Подпись слоя на панели.
+            "key": key,  # Ключ фильтра при запросе OSM.
+            "value": value,  # Точное значение фильтра OSM.
+            "buffer": state.c_buffer,  # Начальный радиус влияния в метрах.
+            "metric": LAYER_METRICS[state.c_metric],  # Вид показателя для буферного анализа.
+        })
+
+
+def remove_custom_layer(index):  # Обработчик удаления пользовательского слоя.
+    st.session_state.custom_tags.pop(index)  # Удаляем слой из списка текущего сеанса.
+
+
+results_geo = st.session_state.results  # Результат последнего расчёта хранится в WGS 84.
+has_results = results_geo is not None  # Проверяем, есть ли данные для карты и экспорта.
+results_json = results_geo.to_json(drop_id=True) if has_results else None  # Один GeoJSON для слоя и экспорта.
+
+
+map_col, control_col = st.columns([5, 2])  # Карта слева, панель управления справа.
+
+
+with control_col:  # Наполняем правую колонку.
+    st.markdown("### 🌍 Геоаналитический сервис")  # Заголовок панели.
+    st.caption("Буферный анализ инфраструктуры на H3‑сетке по данным OpenStreetMap")  # Объясняем назначение сервиса.
+
+    status_placeholder = st.empty()  # Здесь появятся индикатор расчёта или сообщение об ошибке.
+
+    if st.session_state.bbox:  # Показываем статус выбора области.
+        st.success("Область выбрана на карте")  # Подтверждаем выбор фигуры.
+        st.caption("Для расчёта используется прямоугольник по крайним координатам фигуры.")  # Объясняем область расчёта для полигона.
+    else:  # В сеансе ещё нет выбранной области.
+        st.warning("Слева на карте нарисуйте прямоугольник или полигон для анализа")  # Подсказываем, как начать анализ.
+
+    btn_run_col, btn_clear_col = st.columns(2)  # Кнопки анализа и очистки.
+
+    btn_run_col.button(  # Кнопка постановки расчёта.
+        "Запустить анализ",  # Подпись кнопки запуска.
         type="primary",              # Выделенный стиль (синяя кнопка)
-        use_container_width=True,    # Растянуть на всю ширину
+        width="stretch",  # Кнопка занимает всю ширину своей колонки.
+        on_click=request_analysis,  # Передаём событие обработчику запуска.
     )
-    
-    # Кнопка очистки результатов
-    clear_btn = btn_clear_col.button(
-        "Очистить результат",
-        use_container_width=True,
+
+    btn_clear_col.button(  # Кнопка сброса результата.
+        "Очистить результат",  # Подпись кнопки очистки.
+        width="stretch",  # Кнопка занимает всю ширину своей колонки.
         disabled=not has_results,    # Неактивна, если нет результатов
+        on_click=clear_results,  # Передаём событие обработчику очистки.
     )
-    
-    # ------------------------------------
-    # Кнопка экспорта результатов
-    # ------------------------------------
-    if results_geo is not None:
-        st.download_button(
-            "🗺️ Экспорт результата (GeoJSON)",
-            results_geo.to_json(),        # Данные для скачивания
+
+    if results_geo is not None:  # Экспорт доступен после успешного расчёта.
+        st.download_button(  # Экспорт результата.
+            "🗺️ Экспорт результата (GeoJSON)",  # Подпись кнопки выгрузки.
+            results_json,                 # Данные для скачивания
             "results.geojson",            # Имя файла
-            "application/json",           # MIME-тип
-            use_container_width=True,
+            "application/geo+json",       # MIME-тип
+            on_click="ignore",  # Скачивание не перезапускает страницу.
+            width="stretch",  # Кнопка экспорта занимает ширину панели.
         )
-    
+
     st.markdown("---")  # Горизонтальный разделитель
-    
-    # ------------------------------------
-    # Выбор разрешения H3
-    # ------------------------------------
-    h3_res = st.select_slider(
-        "Разрешение H3‑сетки",
+
+    h3_res = st.select_slider(  # Выбор разрешения H3.
+        "Разрешение H3‑сетки",  # Подпись шкалы детализации.
         options=[7, 8, 9, 10],    # Допустимые значения
         value=9                   # По умолчанию
     )
-    
-    st.markdown("---")
-    
-    # ------------------------------------
-    # Выбор предустановленных слоёв
-    # ------------------------------------
-    st.markdown("**Предустановленные слои**")
-    
-    # Извлекаем названия для виджета multiselect
-    preset_names = [p["name"] for p in presets]
-    
-    # Виджет множественного выбора
-    selected_names = st.multiselect(
-        "Выберите слои (тэги):",
-        options=preset_names,
+
+    st.markdown("---")  # Отделяем разрешение от настроек слоёв.
+
+    st.markdown("**Предустановленные слои**")  # Заголовок списка готовых слоёв.
+
+    preset_names = [p["name"] for p in presets]  # Имена слоёв для списка выбора.
+
+    selected_names = st.multiselect(  # Виджет выбора нескольких слоёв.
+        "Выберите слои:",  # Подпись поля выбора.
+        options=preset_names,  # Предлагаем названия из файла конфигурации.
         default=preset_names[:2],    # По умолчанию первые два
     )
-    
-    # Фильтрация полных конфигураций по выбранным названиям
-    # .copy() предотвращает мутацию исходных данных
-    selected_tags = [p.copy() for p in presets if p["name"] in selected_names]
-    
-    # ------------------------------------
-    # Добавление пользовательских слоёв
-    # ------------------------------------
-    with st.expander("Добавить свой слой (тэг)"):
-        # Поля ввода для параметров нового слоя
-        c_name = st.text_input("Название слоя", key="c_name")
-        c_key = st.text_input("OSM key", key="c_key", placeholder="amenity")
-        c_value = st.text_input("OSM value", key="c_value", placeholder="pharmacy")
-        c_buffer = st.number_input(
-            "Буфер (м)",
-            min_value=100,
-            max_value=3000,
-            value=800,
-            step=100,
-            key="c_buffer"
+
+    selected_tags = [p.copy() for p in presets if p["name"] in selected_names]  # Копируем настройки перед правкой радиусов.
+
+    with st.expander("Добавить свой слой"), st.form("custom_layer"):  # Форма отправляет поля вместе.
+        st.text_input("Название слоя", key="c_name")  # Поле отображаемого названия.
+        st.text_input("OSM key", key="c_key", placeholder="amenity")  # Пример ключа тега OSM.
+        st.text_input("OSM value", key="c_value", placeholder="pharmacy")  # Пример значения тега OSM.
+        st.number_input(  # Поле начального радиуса.
+            "Буфер (м)",  # Подпись с единицами измерения.
+            min_value=100,  # Нижний допустимый радиус в метрах.
+            max_value=3000,  # Верхний допустимый радиус в метрах.
+            value=800,  # Начальный радиус нового слоя.
+            step=100,  # Шаг изменения радиуса в метрах.
+            key="c_buffer"  # Ключ поля для обработчика формы.
         )
-        
-        if st.button("Добавить слой (тэг)"):
-            # Валидация: все поля должны быть заполнены
-            if c_name and c_key and c_value:
-                # Добавляем в session state
-                st.session_state.custom_tags.append({
-                    "name": c_name,
-                    "key": c_key,
-                    "value": c_value,
-                    "buffer": c_buffer,
-                    "default_weight": 0.2,
-                })
-                # Перезапуск для обновления интерфейса
-                st.rerun()
-    
-    # Отображение добавленных пользовательских слоёв
-    for i, t in enumerate(st.session_state.custom_tags):
-        cc1, cc2 = st.columns([4, 1])
-        cc1.write(f"• {t['name']}")
-        # Кнопка удаления
-        if cc2.button("✖", key=f"del_{i}"):
-            st.session_state.custom_tags.pop(i)
-            st.rerun()
-    
-    # Объединение предустановленных и пользовательских слоёв
-    all_tags = selected_tags + st.session_state.custom_tags
-    
-    st.markdown("---")
-    
-    # ------------------------------------
-    # Настройка буферов и весов
-    # ------------------------------------
-    weights = {}
-    
-    if all_tags:
-        st.markdown("**Буферы и веса признаков**")
-        
-        for tag in all_tags:
-            col_buf, col_w = st.columns([2, 1])
-            
-            with col_buf:
-                # Поле для настройки радиуса буфера
-                tag["buffer"] = st.number_input(
-                    f"{tag['name']} (м)",
-                    min_value=100,
-                    max_value=3000,
-                    value=int(tag.get("buffer", 800)),
-                    step=100,
-                    key=f"buf_{tag['name']}",
+
+        st.selectbox("Показатель слоя", list(LAYER_METRICS), key="c_metric")  # Выбираем число объектов, длину или площадь.
+        st.form_submit_button("Добавить слой", on_click=add_custom_layer)  # Передаём заполненные поля обработчику.
+        if st.session_state.custom_layer_error:  # Проверяем результат проверки формы.
+            st.warning(st.session_state.custom_layer_error)  # Показываем, что нужно исправить.
+
+    for i, t in enumerate(st.session_state.custom_tags):  # Список добавленных слоёв.
+        cc1, cc2 = st.columns([4, 1])  # Отводим больше места названию слоя, чем кнопке.
+        cc1.text(t["name"])  # Показываем название пользовательского слоя.
+        cc2.button("✖", key=f"del_{t['name']}", on_click=remove_custom_layer, args=(i,))  # Привязываем удаление к позиции этого слоя.
+
+    all_tags = selected_tags + [tag.copy() for tag in st.session_state.custom_tags]  # Все выбранные слои.
+
+    st.markdown("---")  # Отделяем выбор слоёв от их настроек.
+
+    weights = {}  # Сюда запишем веса по именам слоёв.
+
+    if all_tags:  # Настройки нужны, если выбран хотя бы один слой.
+        st.markdown("**Буферы и веса признаков**")  # Заголовок параметров буферного анализа.
+        st.caption("Если все веса равны нулю, индекс равен среднему по слоям.")  # Объясняем поведение при нулевых весах.
+
+        for tag in all_tags:  # Показываем одну пару настроек на слой.
+            col_buf, col_w = st.columns([2, 1])  # Выделяем отдельные колонки для радиуса и веса.
+
+            with col_buf:  # В первой колонке находится радиус.
+                tag["buffer"] = st.number_input(  # Радиус буфера слоя.
+                    f"{tag['name']} (м)",  # Указываем название слоя и единицу измерения.
+                    min_value=100,  # Минимально допустимый радиус.
+                    max_value=3000,  # Максимально допустимый радиус.
+                    value=int(tag.get("buffer", 800)),  # Берём радиус слоя или 800 м по умолчанию.
+                    step=100,  # Меняем радиус с шагом в 100 м.
+                    key=f"buf_{tag['name']}",  # Ключ виджета зависит от имени слоя.
                 )
-            
-            with col_w:
-                # Слайдер для веса признака
-                # Диапазон [-1, 1] позволяет задать негативный фактор
-                weights[tag["name"]] = st.slider(
-                    "Вес",
-                    min_value=-1.0,
-                    max_value=1.0,
+
+            with col_w:  # Во второй колонке находится вес.
+                weights[tag["name"]] = st.slider(  # Отрицательный вес уменьшает итоговый балл.
+                    "Вес",  # Подпись шкалы веса.
+                    min_value=-1.0,  # Нижняя граница допускает отрицательное влияние.
+                    max_value=1.0,  # Верхняя граница положительного влияния.
                     value=0.0,         # По умолчанию нейтральный
-                    step=0.05,
-                    key=f"w_{tag['name']}",
+                    step=0.05,  # Шаг изменения веса.
+                    key=f"w_{tag['name']}",  # Храним настройку отдельно для каждого слоя.
                 )
-    else:
-        st.info("Добавьте хотя бы один слой (тэг) для анализа.")
-    
-    # ------------------------------------
-    # Обработка кнопки "Очистить"
-    # ------------------------------------
-    if clear_btn and has_results:
-        st.session_state.results = None
-        st.rerun()
-    
-    # ------------------------------------
-    # Обработка кнопки "Запустить анализ"
-    # ------------------------------------
-    if run_btn:
-        # Валидация входных данных
-        if not st.session_state.bbox:
-            st.error("Сначала выберите область на карте!")
-        elif not all_tags:
-            st.error("Добавьте хотя бы один слой (тэг)!")
-        else:
-            # Фильтрация нулевых весов
-            effective_weights = {
-                n: w for n, w in weights.items()
-                if abs(w) > 1e-6
-            } or None
-            
-            # Показываем индикатор загрузки
-            with status_placeholder.container():
-                with st.spinner("Выполняется анализ..."):
-                    try:
-                        # ═══════════════════════════════════
-                        # ВЫЗОВ БЭКЕНДА
-                        # ═══════════════════════════════════
-                        # Это единственное место, где фронтенд
-                        # взаимодействует с бэкендом
-                        res = run_analysis(
-                            bbox=st.session_state.bbox,
-                            tags_config=all_tags,
-                            weights=effective_weights,
-                            h3_resolution=h3_res,
-                        )
-                        
-                        # Сохраняем результаты в session state
-                        st.session_state.results = (
-                            res[0] if isinstance(res, tuple) else res
-                        )
-                        
-                        # Обновляем локальные переменные для текущего прогона
-                        # чтобы карта сразу отрисовалась с результатами
-                        has_results = True
-                        results_geo = st.session_state.results.to_crs("EPSG:4326")
-                        
-                    except Exception as e:
-                        st.error(f"Ошибка: {e}")
+    else:  # Список выбранных слоёв пуст.
+        st.info("Добавьте хотя бы один слой для анализа.")  # Подсказываем условие запуска расчёта.
 
-# ═══════════════════════════════════════════════════════════════════════════
-#                          КАРТА (ЛЕВАЯ КОЛОНКА)
-# ═══════════════════════════════════════════════════════════════════════════
 
-with map_col:
-    # ------------------------------------
-    # Создание базовой карты Folium
-    # ------------------------------------
-    m = folium.Map(
-        location=[55.75, 37.62],      # Центр карты (Москва)
-        zoom_start=11,                 # Начальный масштаб
-        attributionControl=False,      # Скрыть атрибуцию
+with map_col:  # Наполняем левую колонку.
+    m = folium.Map(  # Базовая карта.
+        location=[55.75, 37.62],  # Начальный центр карты в порядке широта, долгота.
+        zoom_start=11,  # Уровень приближения при первом открытии.
+        tiles=None,  # Подложка добавляется явным вызовом ниже.
+        max_bounds=True,  # Ограничиваем перемещение границами мировой карты.
+        attribution_control=False,  # Скрываем панель подписи Leaflet.
     )
-    
-    # ------------------------------------
-    # Добавление инструментов рисования
-    # ------------------------------------
-    # Draw plugin позволяет пользователю рисовать фигуры на карте
-    Draw(
-        draw_options={
+    folium.TileLayer(  # Подключаем растровую топографическую подложку.
+        tiles="https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",  # В адресе Esri индекс строки стоит перед индексом столбца.
+        name="Esri World Topographic Map",  # Название базовой карты в списке слоёв.
+        attr="Esri World Topographic Map",  # Служебная подпись слоя для Folium.
+        max_zoom=19,  # Верхний уровень приближения подложки.
+        no_wrap=True,  # Не повторяем растровую подложку за линией перемены дат.
+    ).add_to(m)  # Присоединяем базовую подложку к карте.
+
+    drawn_group = folium.FeatureGroup(control=False).add_to(m)  # Создаём отдельную группу фигур выбора области.
+    if st.session_state.drawing:  # Восстанавливаем фигуру, если она сохранена.
+        ring = st.session_state.drawing["coordinates"][0]  # Берём внешний контур выбранной фигуры.
+        folium.Polygon([(lat, lon) for lon, lat in ring], color="#3388ff", fill=True).add_to(drawn_group)  # Приводим координаты контура к порядку, который принимает Folium.
+
+    Draw(  # Инструменты рисования области.
+        feature_group=drawn_group,  # Инструмент меняет только фигуры выбора области.
+        show_geometry_on_click=False,  # Отключаем окно с координатами фигуры.
+        draw_options={  # Задаём доступные инструменты рисования.
             "polyline": False,         # Отключить рисование линий
-            "polygon": True,           # Разрешить полигоны
+            "polygon": {"allowIntersection": False},  # Запрещаем самопересечение полигона.
             "circle": False,           # Отключить круги
             "marker": False,           # Отключить маркеры
             "circlemarker": False,     # Отключить круглые маркеры
             "rectangle": True,         # Разрешить прямоугольники
         },
         edit_options={"edit": False},  # Запретить редактирование
-    ).add_to(m)
-    
-    # ------------------------------------
-    # Визуализация результатов анализа
-    # ------------------------------------
-    if results_geo is not None:
-        # Определение диапазона значений для цветовой шкалы
-        min_val = float(results_geo["index_score"].min())
-        max_val = float(results_geo["index_score"].max())
-        
-        # Защита от вырожденного диапазона (все значения одинаковы)
-        if max_val - min_val < 1e-9:
-            max_val = min_val + 1.0
-        
-        # Создание ступенчатой цветовой шкалы
-        # Палитра: красный → жёлтый → зелёный (плохо → хорошо)
-        colormap = cm.StepColormap(
-            colors=["#d73027", "#fc8d59", "#fee08b", "#d9ef8b", "#1a9850"],
-            vmin=min_val,
-            vmax=max_val,
-            caption="Индекс обеспеченности",
+    ).add_to(m)  # Присоединяем панель инструментов к карте.
+
+    if has_results:  # Слой H3 появляется после расчёта.
+        min_val = float(results_geo["index_score"].min())  # Нижняя граница цветовой шкалы.
+        max_val = float(results_geo["index_score"].max())  # Верхняя граница шкалы индекса.
+
+        colormap = cm.StepColormap(  # Ступенчатая шкала от красного к зелёному.
+            colors=["#d73027", "#fc8d59", "#fee08b", "#d9ef8b", "#1a9850"],  # Пять цветов для отображения значений.
+            vmin=min_val,  # Минимум шкалы берём из текущего результата.
+            vmax=max_val,  # Максимум шкалы берём из текущего результата.
+            caption="Индекс обеспеченности",  # Подпись легенды на карте.
+            max_labels=4,  # Ограничиваем число подписей делений.
         )
-        
-        # Функция стилизации для каждого гексагона
-        def style_function(feature):
-            score = feature["properties"]["index_score"]
-            return {
-                "fillColor": colormap(score),    # Цвет заливки
+        colormap.width = 300  # Задаём ширину легенды в пикселях.
+
+        def style_function(feature):  # Стиль гексагона по значению индекса.
+            score = feature["properties"]["index_score"]  # Получаем балл из свойств ячейки.
+            return {  # Передаём Leaflet параметры отрисовки.
+                "fillColor": colormap(score) if min_val < max_val else "#bdbdbd",  # Для одинаковых баллов используем нейтральную заливку.
                 "color": "black",                 # Цвет границы
                 "weight": 0.5,                    # Толщина границы
                 "fillOpacity": 0.6,               # Прозрачность
             }
-        
-        # Подготовка полей для всплывающих подсказок
-        feature_names = [
-            c for c in results_geo.columns
-            if c not in ("geometry", "index_score", "h3_index")
+
+        feature_names = [  # Готовим перечень нормированных показателей.
+            c for c in results_geo.columns  # Перебираем исходные столбцы результата.
+            if c not in ("geometry", "index_score", "h3_index")  # Служебные поля исключаем из списка показателей.
         ]
-        tooltip_fields = ["index_score"] + feature_names
-        tooltip_aliases = ["Индекс (общий):"] + [f"{name}:" for name in feature_names]
-        
-        # Добавление слоя GeoJSON с результатами
-        folium.GeoJson(
-            results_geo.to_json(),
-            name="Результаты (общий индекс)",
-            style_function=style_function,
-            tooltip=GeoJsonTooltip(
-                fields=tooltip_fields,
-                aliases=tooltip_aliases,
+        tooltip_fields = ["index_score"] + feature_names  # Поля подсказки при наведении.
+        tooltip_aliases = ["Индекс (общий):"] + [f"{escape(name)}:" for name in feature_names]  # Экранируем подписи пользовательских слоёв перед показом.
+
+        folium.GeoJson(  # Слой с результатами анализа.
+            results_json,  # Используем тот же GeoJSON, что и при экспорте.
+            name="Результаты (общий индекс)",  # Подпись в переключателе слоёв.
+            style_function=style_function,  # Передаём правило окраски каждой ячейки.
+            tooltip=GeoJsonTooltip(  # Подключаем всплывающую подсказку Folium.
+                fields=tooltip_fields,  # Перечисляем свойства ячейки для показа.
+                aliases=tooltip_aliases,  # Передаём подписи к этим свойствам.
                 localize=True,           # Локализация чисел
                 sticky=True,             # Подсказка следует за курсором
             ),
-            show=True,
-        ).add_to(m)
-        
-        # Добавление легенды
-        colormap.add_to(m)
-        
-        # Панель управления слоями
-        folium.LayerControl().add_to(m)
-        
-        # Автоматическое масштабирование к результатам
-        b = results_geo.total_bounds  # [minx, miny, maxx, maxy]
-        m.fit_bounds([[b[1], b[0]], [b[3], b[2]]])
-    
-    # ------------------------------------
-    # Отображение карты в Streamlit
-    # ------------------------------------
-    # Ключ зависит от состояния результатов — это заставляет
-    # Streamlit пересоздать виджет при смене содержимого карты
-    output = st_folium(
-        m,
-        use_container_width=True,
-        height=1000,
-        key=f"map_{'results' if has_results else 'empty'}",
+            show=True,  # Слой результатов виден сразу после расчёта.
+        ).add_to(m)  # Добавляем слой H3 к базовой карте.
+
+        if min_val < max_val:  # Легенда нужна, когда значения различаются.
+            colormap.add_to(m)  # Показываем легенду при разных значениях индекса.
+
+        folium.LayerControl().add_to(m)  # Переключатель слоёв.
+        west, south, east, north = results_geo.total_bounds  # Получаем границы гексагонального слоя.
+        m.fit_bounds([[south, west], [north, east]], padding=(30, 30), max_zoom=15)  # Подбираем масштаб под результат и оставляем поля по краям.
+
+    st_folium(  # Встраиваем собранную карту в Streamlit.
+        m,  # Передаём карту Folium.
+        use_container_width=True,  # Карта занимает всю доступную ширину колонки.
+        height=740,  # Высота карты в пикселях.
+        key="map",  # Ключ для доступа к событиям компонента.
+        center=None if has_results else st.session_state.map_center,  # Без результата восстанавливаем сохранённый центр.
+        zoom=None if has_results else st.session_state.map_zoom,  # Без результата восстанавливаем сохранённый масштаб.
+        returned_objects=["all_drawings", "center", "zoom"],  # Читаем только события, связанные с областью и видом карты.
+        on_change=save_map_selection,  # Передаём события в обработчик выбора области.
     )
-    
-    # ------------------------------------
-    # Обработка нарисованных фигур
-    # ------------------------------------
-    if output and output.get("all_drawings"):
-        # Извлечение последней нарисованной фигуры
-        geom = output["all_drawings"][-1].get("geometry", {})
-        gtype = geom.get("type")
-        coords = None
-        
-        # Извлечение координат в зависимости от типа
-        if gtype == "Polygon":
-            coords = geom["coordinates"][0]
-        elif gtype == "MultiPolygon":
-            coords = geom["coordinates"][0][0]
-        
-        if coords:
-            # Вычисление bounding box
-            lons, lats = zip(*coords)
-            new_bbox = [
-                min(lons), min(lats),    # west, south
-                max(lons), max(lats)     # east, north
-            ]
-            # Защита от лишних ререндеров — обновляем только при реальном изменении
-            if st.session_state.bbox != new_bbox:
-                st.session_state.bbox = new_bbox
+
+
+with control_col:  # Размещаем состояние расчёта в правой колонке.
+    if has_results:  # Показываем сводку при наличии результата.
+        scores = results_geo["index_score"]  # Берём итоговый индекс по всем ячейкам.
+        st.caption(f"Ячеек H3: {len(results_geo)}")  # Сообщаем размер рассчитанной сетки.
+        if scores.nunique() == 1:  # Проверяем, различаются ли баллы между ячейками.
+            st.info(f"Индекс одинаков во всех ячейках: {scores.iloc[0]:.3f}.")  # Показываем общее значение для постоянного индекса.
+
+    if st.session_state.analysis_pending:  # Обрабатываем запуск анализа.
+        if not st.session_state.bbox:  # Проверяем выбор области.
+            st.session_state.analysis_error = "Сначала выберите область на карте!"  # Без выбранной области расчёт начать нельзя.
+        elif not all_tags:  # Проверяем, выбран ли хотя бы один слой.
+            st.session_state.analysis_error = "Добавьте хотя бы один слой!"  # Просим добавить слой перед стартом.
+        else:  # Запускаем расчёт после проверки входов.
+            with status_placeholder.container():  # Используем место, отведённое под состояние анализа.
+                with st.spinner("Выполняется анализ..."):  # Индикатор на время расчёта.
+                    try:  # Отделяем ошибки данных от неожиданных сбоев.
+                        result, _ = run_analysis(  # Передаём параметры анализа бэкенду.
+                            bbox=st.session_state.bbox,  # Передаём границы выбранной области.
+                            tags_config=all_tags,  # Передаём настройки выбранных слоёв.
+                            weights=weights,  # Передаём заданные пользователем веса.
+                            h3_resolution=h3_res,  # Передаём разрешение H3 с панели.
+                        )
+
+                        st.session_state.results = result.to_crs("EPSG:4326")  # Сохраняем результат для карты и экспорта.
+                        st.session_state.analysis_pending = False  # Помечаем успешный расчёт завершённым.
+
+                        st.rerun()  # Перерисовываем страницу с результатами.
+
+                    except (ValueError, OsmDataError) as error:  # Обрабатываем ожидаемые ошибки расчёта.
+                        st.session_state.analysis_error = str(error)  # Сохраняем объяснение для пользователя.
+                    except Exception:  # Перехватываем непредвиденные сбои сервиса.
+                        logging.exception("Ошибка анализа H3")  # Записываем сведения об ошибке в журнал.
+                        st.session_state.analysis_error = (  # Сохраняем короткое сообщение для панели.
+                            "Анализ завершился с ошибкой. Подробности записаны в журнал сервера."  # Указываем, где найти подробности сбоя.
+                        )
+        st.session_state.analysis_pending = False  # Снимаем флаг после ошибки входов или расчёта.
+
+    if st.session_state.analysis_error:  # Проверяем, сохранилось ли сообщение об ошибке.
+        status_placeholder.error(st.session_state.analysis_error)  # Показываем сообщение в выделенном месте.

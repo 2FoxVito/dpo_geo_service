@@ -4,49 +4,57 @@
       "name": "Школы",
       "key": "amenity",
       "value": "school",
-      "buffer": 1600
+      "buffer": 1600,
+      "metric": "count"
     },
     {
       "name": "Метро",
       "key": "railway",
       "value": "subway_entrance",
-      "buffer": 1600
+      "buffer": 1600,
+      "metric": "count"
     },
     {
       "name": "Велодорожки",
       "key": "highway",
       "value": "cycleway",
-      "buffer": 1600
+      "buffer": 1600,
+      "metric": "length"
     },
     {
       "name": "Парки",
       "key": "leisure",
       "value": "park",
-      "buffer": 800
+      "buffer": 800,
+      "metric": "area"
     },
     {
       "name": "Детские сады",
       "key": "amenity",
       "value": "kindergarten",
-      "buffer": 800
+      "buffer": 800,
+      "metric": "count"
     },
     {
       "name": "Поликлиники",
       "key": "amenity",
       "value": "clinic",
-      "buffer": 1600
+      "buffer": 1600,
+      "metric": "count"
     },
     {
       "name": "Автобусные остановки",
       "key": "highway",
       "value": "bus_stop",
-      "buffer": 400
+      "buffer": 400,
+      "metric": "count"
     },
     {
       "name": "Супермаркеты",
       "key": "shop",
       "value": "supermarket",
-      "buffer": 800
+      "buffer": 800,
+      "metric": "count"
     }
   ]
 }
